@@ -1,13 +1,15 @@
+"""SQLite storage: per-user accounts, chats, settings and access list."""
 import os
 import sqlite3
 import threading
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "data.db")
-_lock = threading.Lock()
+DB_PATH = os.environ.get("MAILER_DB_PATH",
+                         os.path.join(os.path.dirname(__file__), "mailer.db"))
+_lock = threading.RLock()
 
 
 def _conn():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -16,17 +18,23 @@ def init_db():
     with _lock:
         conn = _conn()
         conn.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
+        CREATE TABLE IF NOT EXISTS access (
             user_id INTEGER PRIMARY KEY,
-            api_id TEXT DEFAULT '',
-            api_hash TEXT DEFAULT '',
-            phone TEXT DEFAULT '',
-            session TEXT DEFAULT '',
-            me_name TEXT DEFAULT '',
-            message TEXT DEFAULT '',
-            interval REAL DEFAULT 10,
-            running INTEGER DEFAULT 0,
-            sent INTEGER DEFAULT 0
+            name TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS accounts (
+            user_id INTEGER PRIMARY KEY,
+            api_id TEXT,
+            api_hash TEXT,
+            phone TEXT,
+            session TEXT,
+            me_name TEXT
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            user_id INTEGER,
+            key TEXT,
+            value TEXT,
+            PRIMARY KEY (user_id, key)
         );
         CREATE TABLE IF NOT EXISTS chats (
             user_id INTEGER,
@@ -40,154 +48,131 @@ def init_db():
         conn.close()
 
 
-def _ensure_row(user_id):
-    with _lock:
-        conn = _conn()
-        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-        conn.commit()
-        conn.close()
+# ---------- access ----------
 
-
-# ---------- доступ ----------
-
-def is_allowed(user_id, admin_id):
-    if int(user_id) == int(admin_id):
-        return True
+def has_access(user_id: int) -> bool:
     conn = _conn()
-    row = conn.execute("SELECT 1 FROM users WHERE user_id=?", (int(user_id),)).fetchone()
+    row = conn.execute("SELECT 1 FROM access WHERE user_id=?", (user_id,)).fetchone()
     conn.close()
     return row is not None
 
 
-def grant(user_id):
-    _ensure_row(int(user_id))
-
-
-def revoke(user_id):
-    with _lock:
-        conn = _conn()
-        conn.execute("DELETE FROM users WHERE user_id=? AND user_id!=?", (int(user_id), int(user_id)))
-        conn.commit()
-        conn.close()
-
-
-# ---------- аккаунт / настройки ----------
-
-def get_user(user_id):
-    _ensure_row(user_id)
-    conn = _conn()
-    row = conn.execute("SELECT * FROM users WHERE user_id=?", (int(user_id),)).fetchone()
-    conn.close()
-    return dict(row) if row else None
-
-
-def save_account(user_id, api_id="", api_hash="", phone="", session="", me_name=None):
-    _ensure_row(user_id)
+def grant_access(user_id: int, name: str = ""):
     with _lock:
         conn = _conn()
         conn.execute(
-            """UPDATE users SET api_id=?, api_hash=?, phone=?,
-               session=CASE WHEN ?='' THEN session ELSE ? END,
-               me_name=CASE WHEN ?='' THEN me_name ELSE ? END
-               WHERE user_id=?""",
-            (api_id, api_hash, phone,
-             session, session,
-             "" if me_name is None else me_name, "" if me_name is None else me_name,
-             int(user_id)))
+            "INSERT OR IGNORE INTO access (user_id, name) VALUES (?,?)",
+            (user_id, name))
         conn.commit()
         conn.close()
 
 
-def set_message(user_id, text):
-    _ensure_row(user_id)
+def revoke_access(user_id: int) -> bool:
     with _lock:
         conn = _conn()
-        conn.execute("UPDATE users SET message=? WHERE user_id=?", (text, int(user_id)))
+        cur = conn.execute("DELETE FROM access WHERE user_id=?", (user_id,))
         conn.commit()
         conn.close()
+    return cur.rowcount > 0
 
 
-def set_interval(user_id, value):
-    _ensure_row(user_id)
-    with _lock:
-        conn = _conn()
-        conn.execute("UPDATE users SET interval=? WHERE user_id=?", (value, int(user_id)))
-        conn.commit()
-        conn.close()
-
-
-def set_running(user_id, running):
-    _ensure_row(user_id)
-    with _lock:
-        conn = _conn()
-        conn.execute("UPDATE users SET running=?, sent=sent WHERE user_id=?",
-                     (1 if running else 0, int(user_id)))
-        conn.commit()
-        conn.close()
-
-
-def add_sent(user_id, n=1):
-    with _lock:
-        conn = _conn()
-        conn.execute("UPDATE users SET sent=sent+? WHERE user_id=?", (n, int(user_id)))
-        conn.commit()
-        conn.close()
-
-
-def reset_sent(user_id):
-    with _lock:
-        conn = _conn()
-        conn.execute("UPDATE users SET sent=0 WHERE user_id=?", (int(user_id),))
-        conn.commit()
-        conn.close()
-
-
-# ---------- чаты ----------
-
-def replace_chats(user_id, chats):
-    """chats: список (chat_id, title); старое выделение не сохраняем."""
-    with _lock:
-        conn = _conn()
-        conn.execute("DELETE FROM chats WHERE user_id=?", (int(user_id),))
-        conn.executemany(
-            "INSERT OR REPLACE INTO chats (user_id, chat_id, title, selected) VALUES (?,?,?,0)",
-            [(int(user_id), str(cid), t) for cid, t in chats])
-        conn.commit()
-        conn.close()
-
-
-def get_chats(user_id):
+def list_access() -> list:
     conn = _conn()
-    rows = conn.execute(
-        "SELECT * FROM chats WHERE user_id=? ORDER BY selected DESC, title LIMIT 200",
-        (int(user_id),)).fetchall()
+    rows = conn.execute("SELECT * FROM access ORDER BY user_id").fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def toggle_chat(user_id, chat_id):
+def update_access_name(user_id: int, name: str):
+    with _lock:
+        conn = _conn()
+        conn.execute("UPDATE access SET name=? WHERE user_id=?", (name, user_id))
+        conn.commit()
+        conn.close()
+
+
+# ---------- account ----------
+
+def get_account(user_id: int):
+    conn = _conn()
+    row = conn.execute("SELECT * FROM accounts WHERE user_id=?", (user_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_account(user_id: int, api_id: str, api_hash: str, phone: str,
+                 session: str = "", me_name: str = ""):
     with _lock:
         conn = _conn()
         conn.execute(
-            "UPDATE chats SET selected=1-selected WHERE user_id=? AND chat_id=?",
-            (int(user_id), str(chat_id)))
+            """INSERT INTO accounts (user_id, api_id, api_hash, phone, session, me_name)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(user_id) DO UPDATE SET api_id=?, api_hash=?, phone=?,
+                   session=?, me_name=?""",
+            (user_id, api_id, api_hash, phone, session, me_name,
+             api_id, api_hash, phone, session, me_name))
         conn.commit()
         conn.close()
 
 
-def clear_selection(user_id):
+# ---------- settings ----------
+
+def get_setting(user_id: int, key: str, default: str = "") -> str:
+    conn = _conn()
+    row = conn.execute("SELECT value FROM settings WHERE user_id=? AND key=?",
+                       (user_id, key)).fetchone()
+    conn.close()
+    return row["value"] if row else default
+
+
+def set_setting(user_id: int, key: str, value: str):
     with _lock:
         conn = _conn()
-        conn.execute("UPDATE chats SET selected=0 WHERE user_id=?", (int(user_id),))
+        conn.execute(
+            """INSERT INTO settings (user_id, key, value) VALUES (?,?,?)
+               ON CONFLICT(user_id, key) DO UPDATE SET value=?""",
+            (user_id, key, value, value))
         conn.commit()
         conn.close()
 
 
-def get_selected_chats(user_id):
+# ---------- chats ----------
+
+def replace_chats(user_id: int, chats: list):
+    """chats: list of (chat_id, title). Wipes previous selection."""
+    with _lock:
+        conn = _conn()
+        conn.execute("DELETE FROM chats WHERE user_id=?", (user_id,))
+        conn.executemany(
+            "INSERT OR REPLACE INTO chats (user_id, chat_id, title, selected) VALUES (?,?,?,0)",
+            [(user_id, str(cid), title) for cid, title in chats])
+        conn.commit()
+        conn.close()
+
+
+def get_chats(user_id: int) -> list:
     conn = _conn()
     rows = conn.execute(
-        "SELECT chat_id, title FROM chats WHERE user_id=? AND selected=1",
-        (int(user_id),)).fetchall()
+        "SELECT * FROM chats WHERE user_id=? ORDER BY title", (user_id,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def toggle_chat(user_id: int, chat_id: str):
+    with _lock:
+        conn = _conn()
+        conn.execute(
+            "UPDATE chats SET selected = 1 - selected WHERE user_id=? AND chat_id=?",
+            (user_id, str(chat_id)))
+        conn.commit()
+        conn.close()
+
+
+def get_selected_chats(user_id: int) -> list:
+    conn = _conn()
+    rows = conn.execute(
+        "SELECT chat_id, title FROM chats WHERE user_id=? AND selected=1 ORDER BY title",
+        (user_id,)).fetchall()
     conn.close()
     return [(r["chat_id"], r["title"]) for r in rows]
 

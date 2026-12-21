@@ -1,5 +1,7 @@
-*.db
-*.session
 __pycache__/
 *.pyc
+*.db
+*.session
 .env
+venv/
+.git/

@@ -1,14 +1,23 @@
+# Render Blueprint: Telegram mailer bot
+#
+# Deploy: Render Dashboard -> New -> Blueprint -> select this repository.
+# Render will ask you to fill in BOT_TOKEN and ADMIN_IDS (sync: false).
+
 services:
   - type: web
     name: tg-mailer
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: "pip install -r requirements.txt"
-    startCommand: "python bot.py"
+    startCommand: "python main.py"
+    healthCheckPath: /health
+    autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
-        value: 3.11.9
+        value: "3.11.9"
+      # Bot API token — enter when deploying (kept secret, repo is public!)
       - key: BOT_TOKEN
         sync: false
-      - key: ADMIN_ID
+      # Telegram user ids that always have access (comma-separated)
+      - key: ADMIN_IDS
         sync: false
